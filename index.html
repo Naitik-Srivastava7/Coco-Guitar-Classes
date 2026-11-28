@@ -226,6 +226,12 @@
   .att-month{ font-weight:700; font-size:13px; margin:12px 0 2px; }
   .att-month:first-child{ margin-top:4px; }
   .att-total{ border-top:1px dashed var(--line); margin-top:4px; font-weight:700; }
+  /* ---------- due list: pending months + left students ---------- */
+  .pending-pill{ display:inline-block; font-size:13px; font-weight:700; padding:4px 11px; border-radius:12px; background:var(--red-bg); color:var(--red); white-space:nowrap; }
+  .pending-pill.muted{ background:rgba(0,0,0,0.06); color:var(--ink-soft); font-weight:600; }
+  .badge.left{ background:rgba(0,0,0,0.07); color:var(--ink-soft); }
+  @media (max-width: 640px){ .hist-row .pending-pill{ order:2; margin-left:auto; } }
+
   @media print{
     body *{ visibility:hidden; }
     #printArea, #printArea *{ visibility:visible; }
@@ -543,6 +549,7 @@
     <button class="btn-ghost" id="backToStudentsList" type="button" style="width:auto; padding:6px 14px; margin-bottom:14px;">← Back to list</button>
     <h3 id="studentDetailName">Student</h3>
     <div id="studentDetailContact" style="font-size:12.5px; color:var(--ink-soft); margin-bottom:12px;"></div>
+    <div id="studentLeftBanner" style="display:none; background:rgba(0,0,0,0.05); border:1px solid var(--line); border-radius:12px; padding:10px 14px; font-size:13px; color:var(--ink-soft); margin-bottom:12px;">This student has left the class. Their data is kept, but they don't show in Due or the attendance list.</div>
     <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; background:var(--brass-bg); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:16px;">
       <span style="font-size:12.5px; color:var(--ink-soft);">Total earned from this student<br><span id="studentReceiptCount"></span></span>
       <span id="studentTotalPaid" class="num" style="font-family:'Fraunces',serif; font-size:22px; font-weight:700;">₹0</span>
@@ -559,6 +566,11 @@
     </div>
     <button class="btn-primary" id="waiveSaveBtn" type="button">Mark as waived</button>
     <div class="notice" id="waiveNotice"></div>
+    <hr class="hr">
+    <h3>Student status</h3>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-8px;">If this student has left the class, mark them here. Their data stays, but they won't show in Due or the attendance list.</p>
+    <button class="icon-btn" id="studentStatusBtn" type="button" style="border:1px solid var(--line); padding:10px 16px;">Mark as left class</button>
+    <div class="notice" id="studentStatusNotice"></div>
   </div>
 </div>
 </div>
@@ -610,6 +622,7 @@ function escapeHtml(v){ const s = (v===null||v===undefined) ? '' : String(v); re
 /* ---------- student directory (built entirely from existing receipts — no new sheet) ---------- */
 let studentDirectory = {};
 let currentStudentKey = null;
+let leftStudents = {};
 
 // Newest receipt first. Bill date decides, but when two receipts share a
 // bill date (or a date can't be read) the higher receipt number — i.e. the
@@ -673,7 +686,17 @@ function buildStudentDirectory(onlineRows, offlineRows){
     const currentMonthKey = now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0');
     const lastDate = s.receipts[0] ? new Date(s.receipts[0].billDate) : null;
     const lastMonthKey = (lastDate && !isNaN(lastDate)) ? (lastDate.getFullYear() + '-' + String(lastDate.getMonth()+1).padStart(2,'0')) : null;
-    s.isDueThisMonth = lastMonthKey ? (lastMonthKey < currentMonthKey) : true;
+    // Pending months = calendar months from the month AFTER the latest month
+    // paid or waived, up to and including this month. Per-class students (and
+    // anyone with no fee month on file) have no month count, so they keep the
+    // older rule: due if nothing has been recorded this calendar month.
+    s.isPerClass = !!(s.receipts[0] && s.receipts[0].feeType === 'Per class');
+    s.hasLeft = !!leftStudents[s.displayName.trim().toLowerCase()];
+    const nowAbs = now.getFullYear() * 12 + now.getMonth();
+    s.pendingMonths = (best && !s.isPerClass) ? Math.max(0, nowAbs - best.abs) : null;
+    if(s.hasLeft) s.isDueThisMonth = false;
+    else if(s.pendingMonths !== null) s.isDueThisMonth = s.pendingMonths > 0;
+    else s.isDueThisMonth = lastMonthKey ? (lastMonthKey < currentMonthKey) : true;
     s.lastActivityDate = s.receipts[0] ? s.receipts[0].billDate : null;
   });
   return dir;
@@ -769,7 +792,7 @@ function renderStudentsList(){
       <div class="stu-right">
         <div class="stu-label">Last paid</div>
         <div class="stu-month">${escapeHtml(s.lastFeeMonth) || '—'}${s.lastFeeMonthWaived ? ' <span class="stu-waived">(waived)</span>' : ''}</div>
-        ${s.isDueThisMonth ? '<span class="badge due">Due</span>' : ''}
+        ${s.hasLeft ? '<span class="badge left">Left</span>' : (s.isDueThisMonth ? '<span class="badge due">Due</span>' : '')}
       </div>
     </div>`).join('');
   container.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', () => openStudentDetail(el.dataset.open)));
@@ -780,19 +803,26 @@ $('studentSearch').addEventListener('input', renderStudentsList);
 // not the free-text fee month — so it flags anyone with no recorded receipt,
 // paid or waived, yet this calendar month.
 function renderDueList(){
-  const due = Object.values(studentDirectory).filter(s => s.isDueThisMonth);
+  const due = Object.values(studentDirectory).filter(s => s.isDueThisMonth && !s.hasLeft);
   const container = $('dueList');
   if(due.length === 0){
     container.innerHTML = '<div class="empty-note">Everyone\'s recorded for this month. 🎉</div>';
     return;
   }
   due.sort((a,b) => new Date(a.lastActivityDate || 0) - new Date(b.lastActivityDate || 0));
-  container.innerHTML = due.map(s => `
+  container.innerHTML = due.map(s => {
+    const settled = s.lastFeeMonth ? ('Settled till ' + escapeHtml(s.lastFeeMonth) + (s.lastFeeMonthWaived ? ' (waived)' : '') + ' · ') : '';
+    const pill = s.pendingMonths !== null
+      ? `<span class="pending-pill">${s.pendingMonths} ${s.pendingMonths === 1 ? 'month' : 'months'}</span>`
+      : `<span class="pending-pill muted">${s.isPerClass ? 'Per class' : 'No month on file'}</span>`;
+    return `
     <div class="hist-row">
       <span class="hname">${escapeHtml(s.displayName)}</span>
-      <span class="hmeta">Last recorded: ${s.lastActivityDate ? formatDate(s.lastActivityDate) : 'never'}</span>
+      <span class="hmeta">${settled}Last recorded: ${s.lastActivityDate ? formatDate(s.lastActivityDate) : 'never'}</span>
+      ${pill}
       <button class="icon-btn" data-remind="${escapeHtml(s.displayName)}" title="Remind on WhatsApp">Remind</button>
-    </div>`).join('');
+    </div>`;
+  }).join('');
   container.querySelectorAll('[data-remind]').forEach(b => b.addEventListener('click', () => remindStudent(b.dataset.remind)));
 }
 function remindStudent(displayName){
@@ -828,8 +858,32 @@ function openStudentDetail(displayName){
   $('waiveClassMode').value = s.lastClassMode || 'Online';
   $('waiveMonth').value = '';
   setNotice('waiveNotice','');
+  $('studentLeftBanner').style.display = s.hasLeft ? 'block' : 'none';
+  const sb = $('studentStatusBtn');
+  clearTimeout(sb._armTimeout);
+  sb.dataset.armed = ''; sb.classList.remove('confirm-armed');
+  sb.textContent = s.hasLeft ? 'Mark as active again' : 'Mark as left class';
+  setNotice('studentStatusNotice','');
   window.scrollTo(0, 0);
 }
+async function saveStudentStatus(status){
+  const s = studentDirectory[currentStudentKey];
+  if(!s) return;
+  setNotice('studentStatusNotice','Saving...');
+  try{
+    await api({ action:'setStudentStatus', name:s.displayName, status });
+    invalidateCache();
+    await loadStudentDirectory(true);
+    openStudentDetail(s.displayName);
+    setNotice('studentStatusNotice', status === 'Left' ? 'Marked as left — they no longer show in Due.' : 'Marked as active again.', true);
+  }catch(e){ setNotice('studentStatusNotice','Could not save — check your internet connection, and make sure the Google Apps Script is updated to v11.'); }
+}
+$('studentStatusBtn').addEventListener('click', e => {
+  const s = studentDirectory[currentStudentKey];
+  if(!s) return;
+  if(s.hasLeft) saveStudentStatus('Active');
+  else armDeleteButton(e.currentTarget, () => saveStudentStatus('Left'));
+});
 $('backToStudentsList').addEventListener('click', () => {
   $('studentDetailCard').style.display = 'none';
   $('dueCard').style.display = '';
@@ -1079,12 +1133,22 @@ async function apiGet(force){
       const data = await res.json();
       if(!data.ok) throw new Error(data.error || 'request failed');
       sheetDataCache = data;
+      applyStudentStatus(data);
       return data;
     }catch(e){ lastErr = e; if(attempt===1) await new Promise(r => setTimeout(r, 1000)); }
   }
   throw lastErr;
 }
 function invalidateCache(){ sheetDataCache = null; }
+// Students marked as "left the class" live in their own sheet tab; keep a
+// quick lookup (lower-cased name -> true) for the Due list, Students list and
+// Attendance list.
+function applyStudentStatus(data){
+  leftStudents = {};
+  (Array.isArray(data.studentStatus) ? data.studentStatus : []).forEach(r => {
+    if(String(r.Status) === 'Left') leftStudents[String(r.Name || '').trim().toLowerCase()] = true;
+  });
+}
 
 const originalTitle = document.title;
 function receiptFilenameBase(){
@@ -1637,11 +1701,12 @@ function attDateLabel(iso){
 function attStudents(){
   const map = {};
   Object.values(studentDirectory).forEach(s => {
+    if(s.hasLeft && !att.ticked[attKey(s.displayName)]) return;
     map[attKey(s.displayName)] = { name:s.displayName, mode:s.lastClassMode || 'Online', contact:s.phone || '' };
   });
   attRows.forEach(r => {
     const k = attKey(r.StudentName);
-    if(k && !map[k]) map[k] = { name:r.StudentName, mode:r.ClassMode || 'Offline', contact:r.Contact || '' };
+    if(k && !map[k] && !(leftStudents[k] && !att.ticked[k])) map[k] = { name:r.StudentName, mode:r.ClassMode || 'Offline', contact:r.Contact || '' };
   });
   Object.keys(att.extras).forEach(k => { if(!map[k]) map[k] = att.extras[k]; });
   return Object.values(map).sort((a, b) => a.name.localeCompare(b.name));
