@@ -213,6 +213,9 @@
   .att-row input{ width:20px; height:20px; padding:0; border:none; accent-color:var(--brass); flex:none; margin:0; }
   .att-name{ font-weight:600; font-size:14px; }
   .att-sub{ font-size:11.5px; color:var(--ink-soft); }
+  .att-month-head{ display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 2px; margin-top:10px; cursor:pointer; font-family:'Fraunces',serif; font-size:16px; font-weight:700; border-bottom:2px solid var(--brass); }
+  .att-month-head small{ font-family:'Inter',sans-serif; font-size:12.5px; font-weight:600; color:var(--ink-soft); }
+  .att-month-body{ padding-top:10px; }
   .att-hist{ border:1px solid var(--line); border-radius:12px; margin-bottom:8px; overflow:hidden; }
   .att-hist-head{ display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 14px; cursor:pointer; font-size:14px; font-weight:600; }
   .att-hist-head small{ font-weight:400; color:var(--ink-soft); }
@@ -568,7 +571,7 @@
     <div class="notice" id="waiveNotice"></div>
     <hr class="hr">
     <h3>Student status</h3>
-    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-8px;">If this student has left the class, mark them here. Their data stays, but they won't show in Due or the attendance list.</p>
+    <p style="font-size:12.5px; color:var(--ink-soft); margin-top:-8px;">If this student has left the class, mark them here. Their data stays, no new months are added to their dues, and anything already pending stays in Due until it's paid or waived. They won't show in the attendance list.</p>
     <button class="icon-btn" id="studentStatusBtn" type="button" style="border:1px solid var(--line); padding:10px 16px;">Mark as left class</button>
     <div class="notice" id="studentStatusNotice"></div>
   </div>
@@ -691,11 +694,19 @@ function buildStudentDirectory(onlineRows, offlineRows){
     // anyone with no fee month on file) have no month count, so they keep the
     // older rule: due if nothing has been recorded this calendar month.
     s.isPerClass = !!(s.receipts[0] && s.receipts[0].feeType === 'Per class');
-    s.hasLeft = !!leftStudents[s.displayName.trim().toLowerCase()];
-    const nowAbs = now.getFullYear() * 12 + now.getMonth();
-    s.pendingMonths = (best && !s.isPerClass) ? Math.max(0, nowAbs - best.abs) : null;
-    if(s.hasLeft) s.isDueThisMonth = false;
-    else if(s.pendingMonths !== null) s.isDueThisMonth = s.pendingMonths > 0;
+    const leftAt = leftStudents[s.displayName.trim().toLowerCase()];
+    s.hasLeft = !!leftAt;
+    // A student who has left stops collecting NEW months: their count is
+    // frozen at the month they were marked as left. Whatever was pending then
+    // stays in Due until it's paid or waived.
+    let capAbs = now.getFullYear() * 12 + now.getMonth();
+    if(s.hasLeft){
+      const ld = new Date(leftAt);
+      if(!isNaN(ld)) capAbs = Math.min(capAbs, ld.getFullYear() * 12 + ld.getMonth());
+    }
+    s.pendingMonths = (best && !s.isPerClass) ? Math.max(0, capAbs - best.abs) : null;
+    if(s.pendingMonths !== null) s.isDueThisMonth = s.pendingMonths > 0;
+    else if(s.hasLeft) s.isDueThisMonth = false;
     else s.isDueThisMonth = lastMonthKey ? (lastMonthKey < currentMonthKey) : true;
     s.lastActivityDate = s.receipts[0] ? s.receipts[0].billDate : null;
   });
@@ -792,7 +803,7 @@ function renderStudentsList(){
       <div class="stu-right">
         <div class="stu-label">Last paid</div>
         <div class="stu-month">${escapeHtml(s.lastFeeMonth) || '—'}${s.lastFeeMonthWaived ? ' <span class="stu-waived">(waived)</span>' : ''}</div>
-        ${s.hasLeft ? '<span class="badge left">Left</span>' : (s.isDueThisMonth ? '<span class="badge due">Due</span>' : '')}
+        ${s.hasLeft ? '<span class="badge left">Left</span> ' : ''}${s.isDueThisMonth ? '<span class="badge due">Due</span>' : ''}
       </div>
     </div>`).join('');
   container.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', () => openStudentDetail(el.dataset.open)));
@@ -803,7 +814,7 @@ $('studentSearch').addEventListener('input', renderStudentsList);
 // not the free-text fee month — so it flags anyone with no recorded receipt,
 // paid or waived, yet this calendar month.
 function renderDueList(){
-  const due = Object.values(studentDirectory).filter(s => s.isDueThisMonth && !s.hasLeft);
+  const due = Object.values(studentDirectory).filter(s => s.isDueThisMonth);
   const container = $('dueList');
   if(due.length === 0){
     container.innerHTML = '<div class="empty-note">Everyone\'s recorded for this month. 🎉</div>';
@@ -817,6 +828,7 @@ function renderDueList(){
       : `<span class="pending-pill muted">${s.isPerClass ? 'Per class' : 'No month on file'}</span>`;
     return `
     <div class="hist-row">
+      ${s.hasLeft ? '<span class="badge left">Left</span>' : ''}
       <span class="hname">${escapeHtml(s.displayName)}</span>
       <span class="hmeta">${settled}Last recorded: ${s.lastActivityDate ? formatDate(s.lastActivityDate) : 'never'}</span>
       ${pill}
@@ -859,6 +871,8 @@ function openStudentDetail(displayName){
   $('waiveMonth').value = '';
   setNotice('waiveNotice','');
   $('studentLeftBanner').style.display = s.hasLeft ? 'block' : 'none';
+  $('studentLeftBanner').textContent = 'This student has left the class. Their data is kept and no new months are added to their dues.' +
+    (s.pendingMonths > 0 ? ' ' + s.pendingMonths + (s.pendingMonths === 1 ? ' month was' : ' months were') + ' pending when they left — it stays in Due until paid or waived.' : '');
   const sb = $('studentStatusBtn');
   clearTimeout(sb._armTimeout);
   sb.dataset.armed = ''; sb.classList.remove('confirm-armed');
@@ -875,7 +889,9 @@ async function saveStudentStatus(status){
     invalidateCache();
     await loadStudentDirectory(true);
     openStudentDetail(s.displayName);
-    setNotice('studentStatusNotice', status === 'Left' ? 'Marked as left — they no longer show in Due.' : 'Marked as active again.', true);
+    const s2 = studentDirectory[currentStudentKey];
+    setNotice('studentStatusNotice', status !== 'Left' ? 'Marked as active again.' :
+      (s2 && s2.pendingMonths > 0 ? 'Marked as left — their ' + s2.pendingMonths + (s2.pendingMonths === 1 ? ' pending month stays' : ' pending months stay') + ' in Due until paid or waived.' : 'Marked as left — no pending months.'), true);
   }catch(e){ setNotice('studentStatusNotice','Could not save — check your internet connection, and make sure the Google Apps Script is updated to v11.'); }
 }
 $('studentStatusBtn').addEventListener('click', e => {
@@ -1146,7 +1162,7 @@ function invalidateCache(){ sheetDataCache = null; }
 function applyStudentStatus(data){
   leftStudents = {};
   (Array.isArray(data.studentStatus) ? data.studentStatus : []).forEach(r => {
-    if(String(r.Status) === 'Left') leftStudents[String(r.Name || '').trim().toLowerCase()] = true;
+    if(String(r.Status) === 'Left') leftStudents[String(r.Name || '').trim().toLowerCase()] = r.Timestamp || true;
   });
 }
 
@@ -1687,7 +1703,7 @@ function renderPartnerView(){
    that actually have attendance saved ever show up in the history. */
 let attRows = [];
 let closedRows = [];
-let att = { date:'', ticked:{}, extras:{}, filter:'All', view:'date', open:null, closed:false, reason:'', closedSupported:true };
+let att = { date:'', ticked:{}, extras:{}, filter:'All', view:'date', open:null, monthsOpen:{}, closed:false, reason:'', closedSupported:true };
 function localTodayISO(){
   const d = new Date();
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
@@ -1772,7 +1788,7 @@ function renderAttHistory(){
     attRows.forEach(r => { const d = attRowDate(r); if(d) (byDate[d] = byDate[d] || []).push(r); });
     closedRows.forEach(r => { const d = attRowDate(r); if(d) closedMap[d] = String(r.Reason || ''); });
     const allDates = Object.keys(byDate).concat(Object.keys(closedMap).filter(d => !byDate[d])).sort().reverse();
-    html = allDates.map(d => {
+    const dateHtml = d => {
       const isClosed = closedMap[d] !== undefined;
       const rows = (byDate[d] || []).slice().sort((x, y) => String(x.StudentName).localeCompare(String(y.StudentName)));
       const id = 'd:' + d;
@@ -1783,6 +1799,19 @@ function renderAttHistory(){
       const body = att.open !== id ? '' : `<div class="att-hist-body">${list}${btns}</div>`;
       const sub = isClosed ? '<span style="color:var(--red);">Class closed</span>' : (rows.length + ' present');
       return `<div class="att-hist">${head(id, attDateLabel(d), sub)}${body}</div>`;
+    };
+    // Group the dates by month; each month header shows how many classes were
+    // held that month (dates with attendance — closed days are counted apart).
+    const months = {};
+    allDates.forEach(d => { const m = d.slice(0, 7); (months[m] = months[m] || []).push(d); });
+    html = Object.keys(months).sort().reverse().map((m, idx) => {
+      const ds = months[m];
+      const classes = ds.filter(d => closedMap[d] === undefined).length;
+      const closed = ds.length - classes;
+      const isOpen = att.monthsOpen[m] === undefined ? idx === 0 : att.monthsOpen[m];
+      const label = new Date(m + '-01T00:00:00').toLocaleDateString('en-GB', { month:'long', year:'numeric' });
+      const sub = classes + (classes === 1 ? ' class' : ' classes') + (closed ? ' · ' + closed + ' closed' : '');
+      return `<div class="att-month"><div class="att-month-head" data-mon="${m}"><span>${label}</span><small>${sub} ${isOpen ? '▲' : '▼'}</small></div>${isOpen ? `<div class="att-month-body">${ds.map(dateHtml).join('')}</div>` : ''}</div>`;
     }).join('');
   }else{
     const byStu = {};
@@ -1835,6 +1864,12 @@ function setAttPage(v){
 }
 $('attTabMark').addEventListener('click', () => setAttPage('mark'));
 $('attTabHistory').addEventListener('click', () => setAttPage('history'));
+function attMonthKeys(){
+  const m = {};
+  attRows.forEach(r => { const d = attRowDate(r); if(d) m[d.slice(0, 7)] = true; });
+  closedRows.forEach(r => { const d = attRowDate(r); if(d) m[d.slice(0, 7)] = true; });
+  return m;
+}
 function editAttDate(d){
   setAttPage('mark');
   att.date = d; $('attDate').value = d;
@@ -1905,6 +1940,18 @@ $('attHistory').addEventListener('click', e => {
   if(del){ armDeleteButton(del, () => deleteAttendanceDate(del.dataset.delatt)); return; }
   const ed = e.target.closest('[data-edit]');
   if(ed){ editAttDate(ed.dataset.edit); return; }
+  const mh = e.target.closest('.att-month-head');
+  if(mh){
+    const m = mh.dataset.mon;
+    const wasOpen = att.monthsOpen[m] === undefined ? (m === Object.keys(attMonthKeys()).sort().reverse()[0]) : att.monthsOpen[m];
+    att.monthsOpen[m] = !wasOpen;
+    renderAttHistory();
+    if(!wasOpen){
+      const el = Array.from(document.querySelectorAll('.att-month-head')).find(x => x.dataset.mon === m);
+      if(el) bringIntoView(el.parentElement);
+    }
+    return;
+  }
   const h = e.target.closest('.att-hist-head');
   if(h){
     att.open = (att.open === h.dataset.id) ? null : h.dataset.id;
