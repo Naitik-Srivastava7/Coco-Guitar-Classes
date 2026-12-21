@@ -340,7 +340,7 @@
           <div class="field"><label for="receiptNo">Receipt no.</label><input id="receiptNo" readonly placeholder="assigned on save"></div>
           <div class="field"><label for="billDate">Date</label><input id="billDate" type="date"></div>
         </div>
-        <div id="balanceHint" class="link-banner"><span id="balanceHintText"></span><span class="lb-btns"><button type="button" class="icon-btn" id="balanceHintYes" style="border:1px solid var(--line);">Yes, pay it</button><button type="button" class="icon-btn" id="balanceHintNo" style="border:1px solid var(--line);">No, new bill</button></span></div>
+        <div id="balanceHint" class="link-banner"><span id="balanceHintText"></span><span class="lb-btns"><button type="button" class="icon-btn" id="balanceHintYes" style="border:1px solid var(--line);">Yes, add it</button><button type="button" class="icon-btn" id="balanceHintNo" style="border:1px solid var(--line);">No</button></span></div>
         <div id="linkBanner" class="link-banner"><span id="linkBannerText"></span><span class="lb-btns"><button type="button" class="icon-btn" id="linkRemoveBtn" style="border:1px solid var(--line);">Not this</button></span></div>
         <div class="field"><label for="studentName">Student name</label><input id="studentName" list="studentNamesList" placeholder="Student's name" autocomplete="off"></div>
         <datalist id="studentNamesList"></datalist>
@@ -389,6 +389,7 @@
           <div class="field"><label for="classCount">Total classes</label><input id="classCount" type="number" min="0" step="1" placeholder="0"></div>
           <div class="field"><label for="classRate">Fee per class</label><input id="classRate" type="number" min="0" step="1" placeholder="0"></div>
         </div>
+        <div id="carryBanner" class="link-banner"><span id="carryBannerText"></span><span class="lb-btns"><button type="button" class="icon-btn" id="carryRemoveBtn" style="border:1px solid var(--line);">Remove</button></span></div>
         <div class="row2">
           <div class="field"><label for="totalFee" id="totalFeeLabel">Total batch fee</label><input id="totalFee" type="number" min="0" step="1" placeholder="0"></div>
           <div class="field"><label for="amountPaid">Amount paid</label><input id="amountPaid" type="number" min="0" step="1" placeholder="0"></div>
@@ -434,6 +435,8 @@
         <div class="totals">
           <table>
             <tr><td class="label">Total batch fee</td><td id="pTotalFee">0.00</td></tr>
+            <tr id="pCarryRow" style="display:none;"><td class="label" id="pCarryLabel">Previous due</td><td id="pCarry">0.00</td></tr>
+            <tr id="pPayableRow" style="display:none;"><td class="label">Total payable</td><td id="pPayable">0.00</td></tr>
             <tr><td class="label">Amount paid</td><td id="pAmountPaid">0.00</td></tr>
             <tr class="grand" id="pDueRow"><td>Due</td><td id="pDue">0.00</td></tr>
           </table>
@@ -618,7 +621,8 @@ let state = {
   classMode:'Online', receiptNumber:null,
   classType:'Institute', takenBy:'',
   billing:'Fixed', classCount:'', classRate:'',
-  linkedReceipt:'', linkedLabel:'', linkedStudentKey:'', hintDismissedKey:''
+  linkedReceipt:'', linkedLabel:'', linkedStudentKey:'', hintDismissedKey:'',
+  carriedDue:0, carriedFrom:'', carriedLabel:'', carriedStudentKey:''
 };
 let receipts = [];
 let deletedReceipts = [];
@@ -669,11 +673,30 @@ function compareReceiptsNewestFirst(a, b){
 function computeOpenBalances(list){
   const num = r => parseInt(String(r.receiptNumber || '').replace(/\D/g, ''), 10) || 0;
   const sorted = list.slice().sort((a, b) => (new Date(a.billDate) - new Date(b.billDate)) || (num(a) - num(b)));
-  const originals = sorted
-    .filter(r => !r.linkedReceipt && r.feeType !== 'Pending fee' && r.feeType !== 'Waived' && r.feeType !== 'Balance waived' && (parseFloat(r.due) || 0) > 0)
-    .map(r => ({ r, balance: parseFloat(r.due) || 0 }));
-  const byNum = {};
-  originals.forEach(o => { byNum[o.r.receiptNumber] = o; });
+  const originals = [], byNum = {};
+  // Oldest first. A bill that carried earlier dues pays those first; whatever is
+  // left over counts toward its own fee.
+  sorted.forEach(r => {
+    const paid = parseFloat(r.amountPaid) || 0;
+    const carried = parseFloat(r.carriedDue) || 0;
+    let paidToOwn = paid;
+    if(carried > 0){
+      let toOld = Math.min(paid, carried);
+      paidToOwn = paid - toOld;
+      String(r.carriedFrom || '').split(',').map(x => x.trim()).filter(Boolean).forEach(n => {
+        const o = byNum[n];
+        if(!o) return;
+        const take = Math.min(toOld, o.balance);
+        o.balance -= take; toOld -= take;
+      });
+    }
+    if(!r.linkedReceipt && r.feeType !== 'Pending fee' && r.feeType !== 'Waived' && r.feeType !== 'Balance waived'){
+      const bal = carried > 0 ? Math.max(0, (parseFloat(r.totalFee) || 0) - paidToOwn) : (parseFloat(r.due) || 0);
+      const o = { r, balance: bal };
+      originals.push(o);
+      byNum[r.receiptNumber] = o;
+    }
+  });
   sorted.filter(r => r.linkedReceipt).forEach(r => {
     const o = byNum[r.linkedReceipt];
     if(!o) return;
@@ -681,7 +704,7 @@ function computeOpenBalances(list){
     else o.balance = Math.max(0, o.balance - (parseFloat(r.amountPaid) || 0));
   });
   sorted.filter(r => !r.linkedReceipt && r.feeType === 'Pending fee').forEach(p => {
-    let left = parseFloat(p.amountPaid) || 0;
+    let left = Math.max(0, (parseFloat(p.amountPaid) || 0) - (parseFloat(p.carriedDue) || 0));
     originals.forEach(o => {
       if(left <= 0 || o.balance <= 0) return;
       if(new Date(o.r.billDate) > new Date(p.billDate)) return;
@@ -714,7 +737,8 @@ function buildStudentDirectory(onlineRows, offlineRows){
         billing: r.Billing === 'Per class' ? 'Per class' : 'Fixed', classCount: r.Classes || '',
         totalFee: r.TotalFee, amountPaid: r.AmountPaid, due: r.Due, paymentMode: r.PaymentMode,
         currency: r.Currency || '₹', classMode, studentContact: r.StudentContact, batch: r.Batch,
-        classType: r.ClassType === 'Private' ? 'Private' : 'Institute', takenBy: r.TaughtBy || '', linkedReceipt: r.LinkedReceipt || ''
+        classType: r.ClassType === 'Private' ? 'Private' : 'Institute', takenBy: r.TaughtBy || '', linkedReceipt: r.LinkedReceipt || '',
+        carriedDue: r.CarriedDue || '', carriedFrom: r.CarriedFrom || ''
       });
       dir[key].displayName = name; // keep the most recently-typed spelling/casing
     });
@@ -837,6 +861,7 @@ $('studentName').addEventListener('input', e => {
   state.studentName = e.target.value;
   const nameKey = e.target.value.trim().toLowerCase();
   if(state.linkedReceipt && nameKey !== state.linkedStudentKey) setLink('');
+  if(state.carriedDue > 0 && nameKey !== state.carriedStudentKey) clearCarry();
   const match = studentDirectory[nameKey];
   refreshBalanceHint(match);
   if(match){
@@ -1005,6 +1030,39 @@ function applyBalanceToForm(s, b){
   $('balanceHint').style.display = 'none';
   renderPaper();
 }
+/* ---------- adding an earlier due onto the bill being made ----------
+   The bill keeps its own fee; the earlier due is carried on top. The payment
+   entered goes to the old due first, then to this bill's own fee. */
+function clearCarry(){
+  state.carriedDue = 0; state.carriedFrom = ''; state.carriedLabel = ''; state.carriedStudentKey = '';
+  renderPaper();
+}
+function addDueToBill(s){
+  const bals = s.openBalances || [];
+  if(!bals.length) return;
+  // Payments are split between Institute and Private by the bill's class type,
+  // so only dues of the same kind can ride along on this bill.
+  if(state.classType === 'Institute' && !state.takenBy){
+    state.takenBy = bals[0].takenBy || '';
+    setClassType(bals[0].classType || 'Institute');
+  }
+  const same = bals.filter(b => (b.classType || 'Institute') === state.classType && (state.classType !== 'Private' || (b.takenBy || '') === state.takenBy));
+  $('balanceHint').style.display = 'none';
+  if(!same.length){
+    setNotice('notice', "That due belongs to a different class type (Institute / Private), so it can't go on this bill. Use Collect in the student's details to pay it.");
+    return;
+  }
+  state.carriedDue = Math.round(same.reduce((t, b) => t + b.balance, 0) * 100) / 100;
+  state.carriedFrom = same.map(b => b.receiptNumber).join(',');
+  state.carriedLabel = same.length === 1 ? same[0].label : (same.length + ' earlier bills');
+  state.carriedStudentKey = s.displayName.trim().toLowerCase();
+  setNotice('notice', fmtInr(state.carriedDue) + ' previous due added — enter the amount being paid now.', true);
+  renderPaper();
+}
+$('carryRemoveBtn').addEventListener('click', () => {
+  state.hintDismissedKey = state.carriedStudentKey;
+  clearCarry();
+});
 function startBalancePayment(s, b){
   document.querySelectorAll('.tab-btn').forEach(x => x.classList.remove('active'));
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
@@ -1043,18 +1101,18 @@ $('studentBalances').addEventListener('click', e => {
 function refreshBalanceHint(match){
   const box = $('balanceHint');
   const key = match ? match.displayName.trim().toLowerCase() : '';
-  if(!match || !match.openBalances || !match.openBalances.length || state.linkedReceipt || isEditingReceipt || state.hintDismissedKey === key){
+  if(!match || !match.openBalances || !match.openBalances.length || state.linkedReceipt || state.carriedDue > 0 || isEditingReceipt || state.hintDismissedKey === key){
     box.style.display = 'none';
     return;
   }
   const b = match.openBalances[0];
   $('balanceHintText').textContent = match.displayName + ' has ' + fmtInr(match.balanceTotal) + ' pending' +
-    (match.openBalances.length > 1 ? ' (' + match.openBalances.length + ' bills — oldest first: ' + b.label + ', ' + fmtInr(b.balance) + ')' : ' from ' + b.label) + '. Is this bill paying it?';
+    (match.openBalances.length > 1 ? ' (' + match.openBalances.length + ' bills — oldest first: ' + b.label + ', ' + fmtInr(b.balance) + ')' : ' from ' + b.label) + '. Add it to this bill?';
   box.style.display = 'flex';
 }
 $('balanceHintYes').addEventListener('click', () => {
   const s = studentDirectory[state.studentName.trim().toLowerCase()];
-  if(s && s.openBalances.length) applyBalanceToForm(s, s.openBalances[0]);
+  if(s && s.openBalances.length) addDueToBill(s);
 });
 $('balanceHintNo').addEventListener('click', () => {
   state.hintDismissedKey = state.studentName.trim().toLowerCase();
@@ -1137,8 +1195,9 @@ $('takenBy').addEventListener('change', e => { state.takenBy = e.target.value; r
 /* ---------- receipt form ---------- */
 function computeDue(){
   const total = parseFloat(state.totalFee) || 0;
+  const carry = parseFloat(state.carriedDue) || 0;   // earlier unpaid due added to this bill
   const paid = parseFloat(state.amountPaid) || 0;
-  return Math.max(0, total - paid);
+  return Math.max(0, total + carry - paid);
 }
 function renderPaper(){
   $('pReceiptNo').textContent = state.receiptNumber || 'draft';
@@ -1166,11 +1225,19 @@ function renderPaper(){
   const total = parseFloat(state.totalFee) || 0;
   const paid = parseFloat(state.amountPaid) || 0;
   const due = computeDue();
+  const carry = parseFloat(state.carriedDue) || 0;
+  $('pCarryRow').style.display = carry > 0 ? '' : 'none';
+  $('pPayableRow').style.display = carry > 0 ? '' : 'none';
+  $('pCarryLabel').textContent = 'Previous due' + (state.carriedLabel ? ' (' + state.carriedLabel + ')' : '');
+  $('pCarry').textContent = money(state.currency, carry);
+  $('pPayable').textContent = money(state.currency, total + carry);
+  $('carryBanner').style.display = carry > 0 ? 'flex' : 'none';
+  $('carryBannerText').textContent = 'Previous due ' + money(state.currency, carry) + ' added' + (state.carriedLabel ? ' (' + state.carriedLabel + ')' : '') + ' · Total payable ' + money(state.currency, total + carry);
   $('pTotalFee').textContent = money(state.currency, total);
   $('pAmountPaid').textContent = money(state.currency, paid);
   $('pDue').textContent = money(state.currency, due);
   const dueRow = $('pDueRow');
-  dueRow.className = due <= 0 && (total>0||paid>0) ? 'grand clear' : (due>0 ? 'grand due' : 'grand');
+  dueRow.className = due <= 0 && (total+carry>0||paid>0) ? 'grand clear' : (due>0 ? 'grand due' : 'grand');
 
   $('pFooter').textContent = (state.studioName || 'Coco Guitar Classes') + ' · Contact: ' + (state.phone || '—');
   const sigImg = $('pSignatureImg');
@@ -1230,6 +1297,7 @@ $('newBtn').addEventListener('click', () => {
   setBilling('Fixed');
   setLink('');
   state.hintDismissedKey = '';
+  state.carriedDue = 0; state.carriedFrom = ''; state.carriedLabel = ''; state.carriedStudentKey = '';
   ['studentName','studentContact','batch','feeMonth','feeType','totalFee','amountPaid','paymentMode'].forEach(k => $(k).value = '');
   $('billDate').value = state.billDate; $('receiptNo').value = '';
   $('pQrContainer').innerHTML = ''; $('qrCaption').textContent = '';
@@ -1253,6 +1321,7 @@ function buildWhatsAppMessage(){
   const due = computeDue();
   let msg = `Hi ${state.studentName || 'there'}, here is your Coco Guitar Classes payment receipt for ${monthPart} ${yearPart}.\n`;
   msg += `Receipt No: ${state.receiptNumber || 'draft'}\n`;
+  if(state.carriedDue > 0) msg += `Includes previous due: ${state.currency}${(parseFloat(state.carriedDue)||0).toFixed(0)}\n`;
   msg += `Amount paid: ${state.currency}${(parseFloat(state.amountPaid)||0).toFixed(0)}`;
   if(due > 0) msg += `\nBalance due: ${state.currency}${due.toFixed(0)}`;
   msg += `\nThank you for learning with us! 🎸`;
@@ -1406,7 +1475,8 @@ $('saveBtn').addEventListener('click', async () => {
     instructorName: state.instructorName, phone: state.phone,
     classType: state.classType, takenBy: state.classType === 'Private' ? state.takenBy : '',
     billing: state.billing, classCount: state.billing === 'Per class' ? state.classCount : '', classRate: state.billing === 'Per class' ? state.classRate : '',
-    linkedReceipt: state.linkedReceipt || ''
+    linkedReceipt: state.linkedReceipt || '',
+    carriedDue: state.carriedDue > 0 ? state.carriedDue : '', carriedFrom: state.carriedDue > 0 ? state.carriedFrom : ''
   };
   if(isEditingReceipt) record.receiptNumber = state.receiptNumber;
   try{
@@ -1465,6 +1535,9 @@ function editReceipt(receiptNumber, classMode){
   state.takenBy = r.takenBy || '';
   state.classCount = r.classCount || ''; state.classRate = r.classRate || '';
   setLink(r.linkedReceipt || '', r.feeMonth || '', String(r.studentName || '').trim().toLowerCase());
+  state.carriedDue = parseFloat(r.carriedDue) || 0; state.carriedFrom = r.carriedFrom || '';
+  state.carriedLabel = state.carriedFrom ? ('receipt ' + state.carriedFrom.split(',')[0].trim() + (state.carriedFrom.indexOf(',') > -1 ? ' +' : '')) : '';
+  state.carriedStudentKey = String(r.studentName || '').trim().toLowerCase();
   setBilling(r.billing === 'Per class' ? 'Per class' : 'Fixed');
   setClassType(r.classType === 'Private' ? 'Private' : 'Institute');
   setMode(r.classMode);
@@ -1497,7 +1570,8 @@ function normalizeReceipt(r){
     deleted: r.Deleted || '',
     classType: r.ClassType === 'Private' ? 'Private' : 'Institute', takenBy: r.TaughtBy || '',
     billing: r.Billing === 'Per class' ? 'Per class' : 'Fixed', classCount: r.Classes || '', classRate: r.PerClassFee || '',
-    linkedReceipt: r.LinkedReceipt || ''
+    linkedReceipt: r.LinkedReceipt || '',
+    carriedDue: r.CarriedDue || '', carriedFrom: r.CarriedFrom || ''
   };
 }
 // A visible, in-app two-tap confirmation for destructive actions: first
